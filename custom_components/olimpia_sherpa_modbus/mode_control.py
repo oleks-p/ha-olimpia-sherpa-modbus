@@ -57,6 +57,7 @@ from .const import (
     STALLED_AFTER,
     UNMANAGED_AFTER,
 )
+from .writes import NO_ANSWER, NOT_APPLIED
 
 if TYPE_CHECKING:
     from .coordinator import SherpaCoordinator
@@ -190,6 +191,10 @@ class ModeController:
         self._handover = False          # desired came from the panel: announce its write
         self._mismatch = 0              # consecutive writes read back as something else
         self._mismatch_noted = False
+        self._last_back: int | None = None      # the last word the unit read back
+        #: The repair issues that are raised now, so each one is reported when it is
+        #: raised and not on every evaluation, and again if it is raised anew.
+        self._raised: set[str] = set()
         self._at_last_write: dict[str, Any] = {}
 
     # -- state -----------------------------------------------------------------
@@ -409,7 +414,8 @@ class ModeController:
                                     and not self._mismatch_noted)
         try:
             back = await self.coordinator.writes.async_mode_write(
-                word, keepalive=not change, before=polled, expect_serial=True)
+                word, keepalive=not change, before=polled, expect_serial=True,
+                report_failures=False)
         except ServiceValidationError as err:
             # ADDR220 does not read 1 on the unit (the cache was behind), or writes are off.
             _LOGGER.debug("Mode command not written: %s", err)
@@ -421,6 +427,7 @@ class ModeController:
         self._sent(keepalive=not change)
         self._wrote()
         self._handover = self._first = False
+        self._last_back = back
         if back != word:
             self._mismatch += 1
             self._mismatch_noted = True
@@ -560,17 +567,30 @@ class ModeController:
     def _issue(self, issue_id: str, key: str, raised: bool, severity: ir.IssueSeverity,
                placeholders: dict[str, str] | None = None) -> None:
         if raised:
+            if issue_id not in self._raised:
+                self._raised.add(issue_id)
+                self._report_issue(key)
             ir.async_create_issue(self.hass, DOMAIN, issue_id, is_fixable=False,
                                   severity=severity, translation_key=key,
                                   translation_placeholders=placeholders)
         else:
+            self._raised.discard(issue_id)
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
+    def _report_issue(self, key: str) -> None:
+        """An issue that means a write did not take is reported once, when it is raised."""
+        word = None if self.desired is None else self.desired.word
+        if key == "mode_not_applied":
+            self.coordinator.writes.report_mode_issue(NOT_APPLIED, word, self._last_back)
+        elif key == "mode_keepalive_lost":
+            self.coordinator.writes.report_mode_issue(NO_ANSWER, word, None)
 
     def _clear_issues(self) -> None:
         entry_id = self.coordinator.config_entry.entry_id
         for issue_id in (f"serial_control_unmanaged_{entry_id}",
                          f"mode_keepalive_lost_{entry_id}", f"mode_not_applied_{entry_id}"):
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+        self._raised.clear()
 
     # -- diagnostics ------------------------------------------------------------------
 

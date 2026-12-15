@@ -150,6 +150,34 @@ could hurt the installation or cut communication are never writable, for
 example ADDR220, 229, 247 and 401, the model, the cascade, the protections and
 the pump PWM. Details: [docs/write_check.md](docs/write_check.md).
 
+### Events
+
+Every write the integration is asked to make fires
+`olimpia_sherpa_modbus_parameter_written`, whether it worked or not, before any
+error goes back to the caller. A write that is skipped because the unit already
+holds the value, or refused for being invalid or not allowed, fires nothing.
+
+| Field | Meaning |
+|---|---|
+| `entry_id`, `at` | the config entry, and the UTC time |
+| `key`, `table`, `address` | the register (`mode_command` for the operating mode) |
+| `old`, `new`, `read_back` | the value before, the value written and the value read after; `null` when not known |
+| `applied` | `true` only when `outcome` is `applied` |
+| `outcome` | see below |
+
+| `outcome` | When |
+|---|---|
+| `applied` | written, and read back as written |
+| `not_applied` | answered, but the read-back is a different value |
+| `no_answer` | a request of the write timed out, or the link was down |
+| `refused` | the unit answered with a Modbus exception |
+| `held_back` | the write limit above kept it from being sent |
+
+The mode controller's keep-alive (every 60 s) fires nothing. A mode the unit
+stops taking is reported once, when its repair issue is raised: `not_applied`
+for *mode not applied*, `no_answer` for *keep-alive lost* (key `mode_command`).
+It is reported again only if the issue clears and is raised anew.
+
 ## Mode control (opt-in)
 
 Home Assistant can set the unit's operating mode through register 106. The

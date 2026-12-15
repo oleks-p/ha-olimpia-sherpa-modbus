@@ -77,6 +77,12 @@ IGNORED = "ignored"             # accepted, but the register did not change
 REVERTED = "reverted"           # applied, then the controller put its own value back
 UNVERIFIABLE = "unverifiable"   # the current value is outside the spec; nothing written
 
+# What a write ends as, the "outcome" of its event. REFUSED above is one of them.
+APPLIED = "applied"             # written and read back as written
+NOT_APPLIED = "not_applied"     # answered, but the read-back is something else
+NO_ANSWER = "no_answer"         # a request of the sequence timed out, or the link was down
+HELD_BACK = "held_back"         # the write limit kept it from being sent
+
 
 def encode(reg: Reg, value: float) -> int:
     raw = round(value / reg.scale)
@@ -204,13 +210,26 @@ class WriteGate:
                                           "maximum": str(spec.maximum), "step": str(spec.step)})
         raw = encode(reg, value)
         async with self._lock:
-            before = await self._read(reg)
+            before = None
+            try:
+                before = await self._read(reg)
+            except HomeAssistantError as err:
+                self._report(key, reg, None, raw, None, self._failed(err), context)
+                raise
             if before == raw:
                 self.coordinator.patch_register(reg.address, before)
-                return  # already so: no write, no wear
-            self._rate_limit(key)
-            await self._send(reg, raw)
-            after = await self._read(reg)
+                return  # already so: no write, no wear, nothing to report
+            try:
+                self._rate_limit(key)
+            except HomeAssistantError:
+                self._report(key, reg, before, raw, None, HELD_BACK, context)
+                raise
+            try:
+                await self._send(reg, raw)
+                after = await self._read(reg)
+            except HomeAssistantError as err:
+                self._report(key, reg, before, raw, None, self._failed(err), context)
+                raise
             self._note(key, reg, before, raw, after, context)
         if after != raw:
             raise HomeAssistantError(
@@ -252,20 +271,45 @@ class WriteGate:
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="write_failed",
                                      translation_placeholders={"error": str(err)}) from err
 
-    def _note(self, key: str, reg: Reg, before: int, raw: int, after: int,
+    @staticmethod
+    def _failed(err: HomeAssistantError) -> str:
+        """The outcome of a bus failure: the unit answered with an exception, or did not answer."""
+        return REFUSED if isinstance(err.__cause__, SherpaIllegalError) else NO_ANSWER
+
+    def _note(self, key: str, reg: Reg, before: int | None, raw: int, after: int,
               context: Context | None) -> None:
+        """A write that was answered and read back: applied, or not."""
+        self.coordinator.patch_register(reg.address, after)
+        self._report(key, reg, before, raw, after, APPLIED if after == raw else NOT_APPLIED,
+                     context)
+
+    def _report(self, key: str, reg: Reg, before: int | None, raw: int | None,
+                after: int | None, outcome: str, context: Context | None) -> None:
+        """One event, and one log record, for a write the integration was asked to make.
+
+        Fired for a failure too, and before the error goes back to the caller: an
+        automation that writes at night is the one nobody watches. ``None`` is a
+        value that is not known (the read failed, or nothing was sent).
+        """
         coordinator = self.coordinator
-        coordinator.patch_register(reg.address, after)
-        record = {"at": dt_util.utcnow().isoformat(), "key": key, "address": reg.address,
-                  "old": decode(reg, before), "new": decode(reg, raw),
-                  "read_back": decode(reg, after),
-                  "user_id": context.user_id if context else None}
+
+        def decoded(word: int | None) -> float | None:
+            return None if word is None else decode(reg, word)
+
+        record = {"at": dt_util.utcnow().isoformat(), "key": key, "table": "holding",
+                  "address": reg.address, "old": decoded(before), "new": decoded(raw),
+                  "read_back": decoded(after), "applied": outcome == APPLIED,
+                  "outcome": outcome, "user_id": context.user_id if context else None}
         self.log.append(record)
         coordinator.hass.bus.async_fire(
             EVENT_PARAMETER_WRITTEN,
             {"entry_id": coordinator.config_entry.entry_id, **record}, context=context)
-        _LOGGER.info("Wrote %s (register %s): %s -> %s, read back %s", key, reg.address,
-                     record["old"], record["new"], record["read_back"])
+        _LOGGER.info("Wrote %s (register %s): %s -> %s, read back %s (%s)", key, reg.address,
+                     record["old"], record["new"], record["read_back"], outcome)
+
+    def report_mode_issue(self, outcome: str, desired: int | None, read_back: int | None) -> None:
+        """The mode controller raised a repair issue: one event, never one per keep-alive."""
+        self._report(MODE_COMMAND.key, MODE_COMMAND, None, desired, read_back, outcome, None)
 
     # -- the mode command ---------------------------------------------------------
 
@@ -277,7 +321,8 @@ class WriteGate:
 
     async def async_mode_write(self, word: int, *, keepalive: bool, before: int | None = None,
                                context: Context | None = None,
-                               expect_serial: bool = False) -> int:
+                               expect_serial: bool = False,
+                               report_failures: bool = True) -> int:
         """The mode controller's write: FC6 to 106, then FC3 of 106, in one sequence.
 
         Returns the word read back. Always sent, even if 106 holds it already --
@@ -295,6 +340,11 @@ class WriteGate:
         anything else the cache is told, and ``mode_control_inactive`` is raised.
         ``last_mode_sent`` is stamped as soon as the FC6 is acknowledged, whether or
         not the read-back then succeeds: the unit got the word, so its E09 clock restarted.
+
+        A change (``keepalive=False``) that fails is reported like a parameter write
+        that fails: one event, then the error. ``report_failures=False`` is for the
+        controller's own retries of a change, which repeat every tick while a unit
+        is down: the repair issues it raises report that once.
         """
         if not self.allowed:
             raise ServiceValidationError(translation_domain=DOMAIN,
@@ -302,21 +352,29 @@ class WriteGate:
         self._check_mode_word(word)
         reg = MODE_COMMAND
         async with self._lock:
-            if expect_serial:
-                remote_reg = BY_KEY["remote_controls"]
-                remote = await self._read(remote_reg)
-                if remote != 1:
-                    self.coordinator.patch_register(remote_reg.address, remote)
-                    raise ServiceValidationError(translation_domain=DOMAIN,
-                                                 translation_key="mode_control_inactive")
-            if before is None and not keepalive:
-                before = await self._read(reg)
-            await self._send(reg, word)
-            self.last_mode_sent = time.monotonic()
+            report = not keepalive and report_failures
             try:
-                after = await self._read(reg)
-            except HomeAssistantError:
-                after = await self._read(reg)       # once more: the write itself landed
+                if expect_serial:
+                    remote_reg = BY_KEY["remote_controls"]
+                    remote = await self._read(remote_reg)
+                    if remote != 1:
+                        self.coordinator.patch_register(remote_reg.address, remote)
+                        raise ServiceValidationError(translation_domain=DOMAIN,
+                                                     translation_key="mode_control_inactive")
+                if before is None and not keepalive:
+                    before = await self._read(reg)
+                await self._send(reg, word)
+                self.last_mode_sent = time.monotonic()
+                try:
+                    after = await self._read(reg)
+                except HomeAssistantError:
+                    after = await self._read(reg)   # once more: the write itself landed
+            except ServiceValidationError:
+                raise                               # nothing was sent: not a write to report
+            except HomeAssistantError as err:
+                if report:
+                    self._report(reg.key, reg, before, word, None, self._failed(err), context)
+                raise
             if not keepalive:
                 self._note(reg.key, reg, before, word, after, context)
         return after

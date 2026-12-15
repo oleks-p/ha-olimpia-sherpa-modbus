@@ -340,3 +340,133 @@ async def test_polling_keeps_working_around_a_check(hass, writable, fake, freeze
     async_fire_time_changed(hass, dt_util.utcnow())
     await hass.async_block_till_done()
     assert hass.states.get("sensor.sherpa_water_in").state == "25.8"
+
+
+# -- every write is reported with its outcome ---------------------------------------
+
+def _written(hass) -> list:
+    events = []
+    hass.bus.async_listen(f"{DOMAIN}_parameter_written", events.append)
+    return events
+
+
+def _fields(event) -> dict:
+    return {k: event.data[k] for k in
+            ("key", "table", "address", "old", "new", "read_back", "applied", "outcome")}
+
+
+async def test_a_write_that_took_reports_applied(hass, writable, fake, freezer):
+    await _verified(hass)
+    events = _written(hass)
+    freezer.tick(11)
+    await _set(hass, 37.5)
+    await hass.async_block_till_done()
+    assert [_fields(e) for e in events] == [
+        {"key": "heating_setpoint", "table": "holding", "address": HEATING, "old": 35.0,
+         "new": 37.5, "read_back": 37.5, "applied": True, "outcome": "applied"}]
+    assert events[0].data["entry_id"] == writable.entry_id and events[0].data["at"]
+
+
+async def test_a_write_the_unit_does_not_apply_reports_not_applied(hass, writable, fake, freezer):
+    await _verified(hass)
+    events = _written(hass)
+    fake.write_mode[HEATING] = "ignore"
+    freezer.tick(11)
+    with pytest.raises(HomeAssistantError) as err:
+        await _set(hass, 40.0)
+    await hass.async_block_till_done()
+    assert err.value.translation_key == "write_not_applied"
+    assert [_fields(e) for e in events] == [
+        {"key": "heating_setpoint", "table": "holding", "address": HEATING, "old": 35.0,
+         "new": 40.0, "read_back": 35.0, "applied": False, "outcome": "not_applied"}]
+
+
+async def test_a_write_with_no_answer_to_the_read_before_reports_no_answer(
+        hass, writable, fake, freezer):
+    await _verified(hass)
+    events = _written(hass)
+    fake.silent.add(HEATING)
+    freezer.tick(11)
+    with pytest.raises(HomeAssistantError) as err:
+        await _set(hass, 40.0)
+    await hass.async_block_till_done()
+    assert err.value.translation_key == "write_failed"
+    assert [(e.data["outcome"], e.data["old"], e.data["new"], e.data["read_back"],
+             e.data["applied"]) for e in events] == [("no_answer", None, 40.0, None, False)]
+
+
+async def test_a_write_with_no_answer_to_the_write_reports_no_answer(
+        hass, writable, fake, freezer):
+    await _verified(hass)
+    events = _written(hass)
+    freezer.tick(11)
+    real = fake.write
+    fake.write = lambda unit, address, value: None          # the FC6 is never answered
+    with pytest.raises(HomeAssistantError) as err:
+        await _set(hass, 40.0)
+    fake.write = real
+    await hass.async_block_till_done()
+    assert err.value.translation_key == "write_failed"
+    assert [(e.data["outcome"], e.data["old"], e.data["new"], e.data["read_back"])
+            for e in events] == [("no_answer", 35.0, 40.0, None)]
+
+
+async def test_a_write_the_unit_refuses_reports_refused(hass, writable, fake, freezer):
+    await _verified(hass)
+    events = _written(hass)
+    fake.write_mode[HEATING] = "refuse"
+    freezer.tick(11)
+    with pytest.raises(HomeAssistantError) as err:
+        await _set(hass, 40.0)
+    await hass.async_block_till_done()
+    assert err.value.translation_key == "write_refused"
+    assert [(e.data["outcome"], e.data["old"], e.data["new"], e.data["read_back"],
+             e.data["applied"]) for e in events] == [("refused", 35.0, 40.0, None, False)]
+
+
+async def test_a_write_held_back_by_the_limit_reports_held_back(hass, writable, fake, freezer):
+    await _verified(hass)
+    freezer.tick(11)
+    await _set(hass, 36.0)
+    events = _written(hass)
+    with pytest.raises(HomeAssistantError) as err:
+        await _set(hass, 36.5)             # the same register again within 10 s
+    await hass.async_block_till_done()
+    assert err.value.translation_key == "rate_limited"
+    assert [(e.data["outcome"], e.data["old"], e.data["new"], e.data["read_back"],
+             e.data["applied"]) for e in events] == [("held_back", 36.0, 36.5, None, False)]
+
+
+async def test_a_write_that_landed_but_was_not_read_back_reports_no_answer(
+        hass, writable, fake, freezer):
+    await _verified(hass)
+    events = _written(hass)
+    freezer.tick(11)
+    real = fake.read
+    reads = []
+
+    def read(unit, fc, address, count):
+        if address == HEATING:
+            reads.append(1)
+            if len(reads) > 1:                                # the read-back gets no answer
+                return None
+        return real(unit, fc, address, count)
+
+    fake.read = read
+    with pytest.raises(HomeAssistantError):
+        await _set(hass, 40.0)
+    fake.read = real
+    await hass.async_block_till_done()
+    assert fake.registers[HEATING] == 400                     # it did land
+    assert [(e.data["outcome"], e.data["old"], e.data["new"], e.data["read_back"],
+             e.data["applied"]) for e in events] == [("no_answer", 35.0, 40.0, None, False)]
+
+
+async def test_a_value_already_so_or_not_allowed_reports_nothing(hass, writable, fake):
+    await _verified(hass)
+    events = _written(hass)
+    await _set(hass, 35.0)                                    # already so: no write
+    with pytest.raises(ServiceValidationError):
+        await _set(hass, 37.3)                                # off the step
+    await hass.async_block_till_done()
+    assert events == []

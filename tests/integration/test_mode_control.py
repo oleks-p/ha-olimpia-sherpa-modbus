@@ -397,7 +397,8 @@ async def test_a_unit_that_ignores_the_word_raises_not_applied_after_three_ticks
     assert "mode_not_applied" not in _issues(hass, config_entry)
     await advance(30)
     assert "mode_not_applied" in _issues(hass, config_entry)
-    assert len(events) == 1                                  # not one per retry
+    # not one per retry: the change once, and the issue once when it is raised
+    assert [e.data["outcome"] for e in events] == ["not_applied", "not_applied"]
 
     fake.write_mode[106] = "accept"
     await advance(20)
@@ -888,3 +889,117 @@ async def test_ticks_that_are_not_ten_seconds_apart_still_write_once_a_minute(
     assert len(gaps) >= 12 and min(gaps) >= 60             # never more often than a minute
     assert max(gaps) <= 60 + max(steps) + 10               # and never later than a tick or two
     assert mode.max_gap_s < E09_DETECT and fake.e09_episodes == []
+
+
+# -- every failure of a change is reported; the keep-alive is not --------------------
+
+def _written(hass) -> list:
+    events = []
+    hass.bus.async_listen(f"{DOMAIN}_parameter_written", events.append)
+    return events
+
+
+async def test_a_mode_change_with_no_answer_is_reported(
+        hass, config_entry, with_mode_control, modbus_clients, mode_unit, advance):
+    fake = mode_unit
+    mode = await _active(hass, config_entry, fake, advance)
+    events = _written(hass)
+    fake.write = lambda unit, address, value: None           # the FC6 is never answered
+    with pytest.raises(HomeAssistantError):
+        await mode.async_command(lambda _: Desired("heating"), None)
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    assert events[0].data["key"] == "mode_command" and events[0].data["outcome"] == "no_answer"
+    assert events[0].data["new"] == HEATING and events[0].data["applied"] is False
+    assert events[0].data["read_back"] is None
+
+
+async def test_a_mode_change_the_unit_refuses_is_reported(
+        hass, config_entry, with_mode_control, modbus_clients, mode_unit, advance):
+    fake = mode_unit
+    mode = await _active(hass, config_entry, fake, advance)
+    events = _written(hass)
+    fake.write_mode[106] = "refuse"
+    with pytest.raises(HomeAssistantError):
+        await mode.async_command(lambda _: Desired("heating"), None)
+    assert [e.data["outcome"] for e in events] == ["refused"]
+
+
+async def test_a_mode_change_not_held_is_not_applied(
+        hass, config_entry, with_mode_control, modbus_clients, mode_unit, advance):
+    fake = mode_unit
+    mode = await _active(hass, config_entry, fake, advance)
+    events = _written(hass)
+    fake.write_mode[106] = "ignore"
+    with pytest.raises(HomeAssistantError):
+        await mode.async_command(lambda _: Desired("heating"), None)
+    assert len(events) == 1
+    assert events[0].data["outcome"] == "not_applied" and events[0].data["key"] == "mode_command"
+    assert events[0].data["new"] == HEATING and events[0].data["read_back"] != HEATING
+
+
+async def test_keepalive_writes_fire_nothing(
+        hass, config_entry, with_mode_control, modbus_clients, mode_unit, advance, mode_writes):
+    fake = mode_unit
+    mode = await _active(hass, config_entry, fake, advance)
+    await advance(10)
+    events = _written(hass)
+    count = len(mode_writes())
+    await advance(300)
+    assert len(mode_writes()) >= count + 4                    # several keep-alives went out
+    assert events == [] and mode.keepalive_writes >= 4
+
+
+async def test_a_keepalive_that_fails_is_silent_until_the_issue_is_raised(
+        hass, config_entry, with_mode_control, modbus_clients, mode_unit, advance):
+    fake = mode_unit
+    await _active(hass, config_entry, fake, advance)
+    await advance(10)
+    events = _written(hass)
+    fake.write = lambda unit, address, value: None
+    await advance(200)                                        # tick after tick fails
+    assert events == []
+    await advance(100)                                        # past E09_DETECT: raised
+    assert "mode_keepalive_lost" in _issues(hass, config_entry)
+    assert [e.data["outcome"] for e in events] == ["no_answer"]
+
+
+async def test_mode_not_applied_raised_fires_once(
+        hass, config_entry, with_mode_control, modbus_clients, mode_unit, advance):
+    fake = mode_unit
+    mode = await _active(hass, config_entry, fake, advance)
+    mode.desired, mode._last_back = Desired("heating"), 0
+    events = _written(hass)
+    mode._mismatch = 3                                        # NOT_APPLIED_TICKS
+    for _ in range(3):
+        mode._evaluate_issues(time.monotonic())
+    await hass.async_block_till_done()
+    assert "mode_not_applied" in _issues(hass, config_entry)
+    assert len(events) == 1
+    data = events[0].data
+    assert (data["outcome"], data["key"], data["new"], data["read_back"], data["applied"]) == (
+        "not_applied", "mode_command", HEATING, 0, False)
+
+
+async def test_keepalive_lost_raised_fires_once_and_again_after_clearing(
+        hass, config_entry, with_mode_control, modbus_clients, mode_unit, advance):
+    fake = mode_unit
+    mode = await _active(hass, config_entry, fake, advance)
+    events = _written(hass)
+    now = time.monotonic()
+    mode._active_since = now - 400
+
+    def evaluate(last_sent):
+        mode.last_sent = last_sent
+        mode._evaluate_issues(now)
+
+    evaluate(now - 300)                                       # raised
+    evaluate(now - 300)                                       # still raised
+    evaluate(now - 301)
+    assert "mode_keepalive_lost" in _issues(hass, config_entry)
+    assert [e.data["outcome"] for e in events] == ["no_answer"]
+    assert events[0].data["key"] == "mode_command" and events[0].data["read_back"] is None
+    evaluate(now)                                             # a write: cleared
+    assert "mode_keepalive_lost" not in _issues(hass, config_entry)
+    evaluate(now - 300)                                       # raised again
+    assert [e.data["outcome"] for e in events] == ["no_answer", "no_answer"]

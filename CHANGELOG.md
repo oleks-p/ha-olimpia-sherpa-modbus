@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.3 — 2026-12-15
+
+- **Every write is reported, with what happened.** `olimpia_sherpa_modbus_parameter_written`
+  used to fire only for a write that was answered and read back. It now fires
+  for every write the integration is asked to make, before any error goes back
+  to the caller, and carries an `outcome` (`applied`, `not_applied`, `no_answer`,
+  `refused`, `held_back`), `applied` and `table`. A write that failed has
+  `read_back: null`; `old` is `null` if the first read already failed. The
+  existing fields keep their meaning. A write skipped because the unit already
+  holds the value fires nothing.
+- **Mode changes** that fail are reported too (`key: mode_command`). The 60 s
+  keep-alive stays silent; a mode the unit stops taking is reported once when
+  its repair issue (*mode not applied*, *keep-alive lost*) is raised, and again
+  if it is raised anew after clearing.
+
 ## 0.6.2 — 2026-11-06
 
 - **Home Assistant 2026.11:** the climate and water heater entities provide
